@@ -1,0 +1,48 @@
+"use client";
+import { QRCodeSVG } from "qrcode.react";
+import { QrCode, Printer } from "lucide-react";
+
+// LIVE website ka link — QR code isi ko kholta hai (Cloudflare Pages demo link)
+const SITE_URL = "https://restaurant-demo.vercel.app";
+
+const TABLES = [1, 2, 3, 4, 5, 6, 7, 8];
+
+export default function TablesPage() {
+  return (
+    <div className="min-h-screen bg-white text-gray-900">
+      <header className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 px-4 py-4">
+        <p className="flex items-center gap-2 text-xl font-bold text-emerald-900 sm:text-2xl">
+          <QrCode className="h-7 w-7 shrink-0" /> Table QR Codes
+        </p>
+        <button
+          onClick={() => window.print()}
+          className="flex min-h-[44px] items-center gap-2 rounded-full bg-emerald-900 px-4 py-2 font-semibold text-white hover:bg-emerald-950"
+        >
+          <Printer className="h-5 w-5" /> Print All
+        </button>
+      </header>
+
+      <main className="mx-auto max-w-6xl px-4 pb-14">
+        <p className="text-center text-gray-600">
+          Har table ka QR code alag hai — customer scan kare to usi table ka order aaye.
+          Print kar ke table par lagao.
+        </p>
+        <div className="mt-8 grid gap-6 sm:grid-cols-2 lg:grid-cols-4">
+          {TABLES.map((n) => (
+            <div key={n} className="rounded-2xl border-2 border-gray-200 p-6 text-center shadow-sm">
+              <p className="text-2xl font-extrabold">Table {n}</p>
+              <div className="mx-auto mt-4 w-fit rounded-xl border p-3">
+                <QRCodeSVG value={`${SITE_URL}/menu?table=${n}`} size={160} />
+              </div>
+              <p className="mt-4 font-semibold text-emerald-900">Scan to Order</p>
+              <p className="mt-1 text-sm font-bold">Maple Street Bistro</p>
+            </div>
+          ))}
+        </div>
+        <p className="mt-8 rounded-2xl bg-[#faf6ef] p-4 text-center text-sm text-emerald-950">
+          QR code live website kholta hai — customer scan kare to usi table ka menu khul jata hai.
+        </p>
+      </main>
+    </div>
+  );
+}
