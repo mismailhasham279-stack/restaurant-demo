@@ -23,7 +23,6 @@ import {
   Sparkles,
   ArrowLeft,
   Timer,
-  ShieldCheck,
   RotateCcw,
   Gamepad2,
   Users,
@@ -35,6 +34,8 @@ import {
   Crown,
   ShoppingBag,
   Bike,
+  CakeSlice,
+  UtensilsCrossed,
 } from "lucide-react";
 
 // ---- Order mode: Dine-in (table) / Takeaway / Delivery ----
@@ -164,7 +165,7 @@ function nowTime(): string {
 // 3 rounds jeetna waqai mushkil hai — is liye jeetne par 10% off milta hai.
 const ZONE_WIDTH = 8;
 const BASE_SPEED = 120; // % per second — round 1
-const SPEED_LABELS = ["Tez", "Aur tez!", "Bohat tez!"];
+const SPEED_LABELS = ["Fast", "Faster!", "Fastest!"];
 
 
 export default function TrackPage() {
@@ -184,12 +185,10 @@ export default function TrackPage() {
       const m = params.get("mode");
       if (m === "takeaway" || m === "delivery" || m === "dine-in") {
         setMode(m);
-        setSecondsLeft(COUNTDOWN_MINUTES[m] * 60);
       } else {
         const saved = localStorage.getItem("bistro_order_mode");
         if (saved === "takeaway" || saved === "delivery" || saved === "dine-in") {
           setMode(saved);
-          setSecondsLeft(COUNTDOWN_MINUTES[saved] * 60);
         }
       }
       setCustomer(readCustomer());
@@ -201,13 +200,12 @@ export default function TrackPage() {
   // ---- Order cancel — kitchen/counter se cancel ho to yahan dikhega ----
   const [orderCancelled, setOrderCancelled] = useState(false);
 
-  // ---- Live countdown — mode ke hisab se (dine-in 15:00, takeaway 20:00, delivery 45:00) ----
-  const [secondsLeft, setSecondsLeft] = useState(15 * 60);
-  useEffect(() => {
-    if (secondsLeft <= 0) return;
-    const timer = setInterval(() => setSecondsLeft((s) => Math.max(0, s - 1)), 1000);
-    return () => clearInterval(timer);
-  }, [secondsLeft]);
+  // ---- Live countdown — mode ke hisab se (dine-in 10:00, takeaway 10:00, delivery 30:00) ----
+  // Timer order ke ASAL start waqt se hisaab hota hai, page khulne se nahi.
+  // Chess/chat me ja kar wapas aao to bhi sahi bacha hua waqt dikhega,
+  // 10:00 se dobara shuru nahi hoga. Start waqt neeche wale effect me
+  // Supabase order ke created_at (ya localStorage "bistro_timer_start") se aata hai.
+  const [secondsLeft, setSecondsLeft] = useState(COUNTDOWN_MINUTES["dine-in"] * 60);
 
   const mm = String(Math.floor(secondsLeft / 60)).padStart(2, "0");
   const ss = String(secondsLeft % 60).padStart(2, "0");
@@ -224,6 +222,54 @@ export default function TrackPage() {
   // Supabase connect na ho to sbOrder null rehta hai aur neeche localStorage hi chalta hai.
   const [sbOrder, setSbOrder] = useState<SupabaseOrder | null>(null);
   const sbOrderRef = useRef<SupabaseOrder | null>(null);
+
+  // ---- Countdown ka asal hisaab — order ke start waqt se ----
+  // 1) Supabase order ka created_at = order place hone ka asal waqt (sab se sahi).
+  // 2) Wo na mile to localStorage "bistro_timer_start" me save start waqt —
+  //    lekin sirf tab jab wo ISI order ka ho (order id + received waqt match).
+  // 3) Dono na hon to abhi ka waqt start maan kar save kar do.
+  // Har second bacha waqt start se dobara hisaab hota hai — page band karke
+  // wapas aane par bhi sahi waqt, kabhi negative nahi, zero par ruk jata hai.
+  const sbOrderId = sbOrder?.id ?? null;
+  const sbOrderCreatedAt = sbOrder?.created_at ?? null;
+  useEffect(() => {
+    const duration = COUNTDOWN_MINUTES[mode] * 60;
+    let start: number | null = null;
+    const createdMs = sbOrderCreatedAt ? Date.parse(sbOrderCreatedAt) : NaN;
+    if (Number.isFinite(createdMs) && createdMs > 0) {
+      start = createdMs;
+    } else {
+      try {
+        const orderId = localStorage.getItem("bistro_supabase_order_id");
+        const received = readOrderTimes().received ?? "";
+        const raw = localStorage.getItem("bistro_timer_start");
+        const saved = raw ? JSON.parse(raw) : null;
+        if (
+          saved &&
+          typeof saved.start === "number" &&
+          saved.orderId === orderId &&
+          saved.received === received
+        ) {
+          start = saved.start;
+        } else {
+          start = Date.now();
+          localStorage.setItem(
+            "bistro_timer_start",
+            JSON.stringify({ orderId, received, start })
+          );
+        }
+      } catch {
+        start = Date.now();
+      }
+    }
+    const tick = () => {
+      const elapsed = Math.floor((Date.now() - (start as number)) / 1000);
+      setSecondsLeft(Math.max(0, duration - elapsed));
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [mode, sbOrderId, sbOrderCreatedAt]);
 
   // ---- Supabase se live order suno — realtime + har 2 second poll (backup) ----
   useEffect(() => {
@@ -294,9 +340,6 @@ export default function TrackPage() {
     const id = setInterval(refresh, 2000);
     return () => clearInterval(id);
   }, [mode]);
-
-  // ---- Call Staff button (DINE-IN) ----
-  const [staffCalled, setStaffCalled] = useState(false);
 
   // ---- Service buttons — Pani / Bill / Table saaf / Waiter ko bulao (DINE-IN ONLY) ----
   // Request localStorage "bistro_service_requests" me save hoti hai —
@@ -516,7 +559,7 @@ export default function TrackPage() {
         setGameResult("won");
       } else {
         // Round jeet gaye — agla round aur tez
-        setRoundMsg(`Round ${round} jeet gaye! Round ${round + 1} — aur tez!`);
+        setRoundMsg(`Round ${round} won! Round ${round + 1} — faster!`);
         const next = round + 1;
         setTimeout(() => startRound(next), 900);
       }
@@ -596,7 +639,7 @@ export default function TrackPage() {
             mode === "takeaway"
               ? "Ready for Pickup — show Order # at the counter"
               : mode === "delivery"
-                ? "Out for Delivery — rider nikal gaya"
+                ? "Out for Delivery — rider is on the way"
                 : "Ready — on its way to you",
           style: "bg-green-100 text-green-800",
         }
@@ -609,6 +652,26 @@ export default function TrackPage() {
 
   // ---- Dobara wahi order — mode ke sath (table sirf dine-in me) ----
   const reorderHref = isDineIn ? `/menu?table=${tableNum}` : `/menu?mode=${mode}`;
+  const dessertHref = `/menu?table=${tableNum}&category=Desserts`;
+
+  const renderServiceButton = (t: ServiceType, big = false) => {
+    const sent = sentServices.includes(t);
+    const cooling = sent && Date.now() < (cooldownUntil[t] ?? 0);
+    const Icon = t === "water" ? Droplets : t === "bill" ? Receipt : t === "come" ? Hand : Sparkles;
+    return (
+      <button
+        key={t}
+        onClick={() => sendServiceRequest(t)}
+        disabled={cooling}
+        className={`flex items-center justify-center gap-2 rounded-2xl font-extrabold ${
+          big ? "min-h-16 px-4 py-4 text-base" : "min-h-14 px-3 py-3 text-sm"
+        } ${cooling ? "bg-green-100 text-green-700" : "bg-[#faf6ef] text-emerald-950 hover:bg-[#f5efe4]"}`}
+      >
+        <Icon className={big ? "h-6 w-6 shrink-0" : "h-5 w-5 shrink-0"} />
+        {cooling ? "Sent ✓" : SERVICE_LABELS[t]}
+      </button>
+    );
+  };
 
   return (
     <div className="min-h-screen bg-white text-gray-900">
@@ -672,7 +735,7 @@ export default function TrackPage() {
         {/* ============ TAKEAWAY — ORDER CODE BOX ============ */}
         {mode === "takeaway" && (
           <div className="mt-6 rounded-3xl border-2 border-emerald-800 bg-[#faf6ef] p-6 text-center shadow-sm">
-            <p className="text-sm font-bold text-emerald-950">Aap ka Order Code</p>
+            <p className="text-sm font-bold text-emerald-950">Your Order Code</p>
             <p className="mt-1 text-4xl font-extrabold text-emerald-900">Order #{ORDER.id}</p>
             <p className="mt-2 text-gray-700">Show this code at the counter — pick up once your order is ready.</p>
             {customer.name && (
@@ -681,7 +744,7 @@ export default function TrackPage() {
               </p>
             )}
             <p className="mt-1 text-sm font-semibold text-gray-600">
-              Pickup: {customer.pickupTime || "20"} min me
+              Pickup in about {customer.pickupTime || "20"} minutes
             </p>
           </div>
         )}
@@ -689,7 +752,7 @@ export default function TrackPage() {
         {/* ============ DELIVERY — ADDRESS BOX ============ */}
         {mode === "delivery" && (
           <div className="mt-6 rounded-3xl bg-[#faf6ef] p-6 shadow-sm">
-            <p className="text-center text-lg font-extrabold">Deliver ho raha hai — yahan pahunchega:</p>
+            <p className="text-center text-lg font-extrabold">Delivery address</p>
             {customer.name && (
               <p className="mt-2 text-center font-bold">
                 {customer.name} · {customer.phone}
@@ -704,76 +767,128 @@ export default function TrackPage() {
           </div>
         )}
 
-        {/* ============ CALL STAFF — DINE-IN ONLY ============ */}
-        {isDineIn && (
-          <div className="mt-6">
-            {staffCalled ? (
-              <div className="flex items-center justify-center gap-2 rounded-2xl bg-green-100 p-4 font-bold text-green-800">
-                <Check className="h-6 w-6" /> Staff is coming to Table {tableNum}
-              </div>
-            ) : (
-              <button
-                onClick={() => setStaffCalled(true)}
-                className="mx-auto flex w-fit items-center justify-center gap-2 rounded-full border-2 border-emerald-900 bg-white px-10 py-3 font-bold text-emerald-900 hover:bg-[#faf6ef]"
+        {/* ============ WAITING ACTIONS — DINE-IN, before served ============ */}
+        {isDineIn && !isServed && !orderCancelled && (
+          <section className="mt-6 rounded-3xl bg-white p-5 shadow-md sm:p-6">
+            <h2 className="text-2xl font-extrabold">While you wait</h2>
+            <a
+              href="#waiting-game"
+              className="mt-4 flex min-h-16 w-full items-center justify-center gap-3 rounded-full bg-emerald-900 px-6 py-4 text-lg font-extrabold text-white shadow-md hover:bg-emerald-950"
+            >
+              <Gamepad2 className="h-7 w-7" /> Play a Game While You Wait
+            </a>
+            <div className="mt-3 grid grid-cols-2 gap-3">
+              {renderServiceButton("come", true)}
+              {renderServiceButton("water", true)}
+              <Link
+                href={reorderHref}
+                className="flex min-h-16 items-center justify-center gap-2 rounded-2xl bg-[#faf6ef] px-4 py-4 text-center font-extrabold text-emerald-950 hover:bg-[#f5efe4]"
               >
-                <BellRing className="h-5 w-5" /> Call Staff
-              </button>
-            )}
-          </div>
-        )}
-
-        {/* ============ SERVICE BUTTONS — Pani / Bill / Table saaf / Waiter ko bulao — DINE-IN ONLY ============ */}
-        {isDineIn && (
-          <div className="mt-6 rounded-2xl bg-white p-4 shadow-md sm:p-6">
-            <h2 className="text-xl font-bold">Need Anything Else?</h2>
-            <p className="mt-1 text-sm text-gray-500">
-              Tap a button — staff will know right away.
-            </p>
-            <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
-              {(["water", "bill", "clean", "come"] as ServiceType[]).map((t) => {
-                const sent = sentServices.includes(t);
-                // 30 second ka wait khatm ho to button dobara dab sakta hai
-                // (request abhi active ho to bhi — har 2 second refresh hota hai, is liye
-                // wait khatm hote hi button khud wapas normal ho jayega)
-                const cooling = sent && Date.now() < (cooldownUntil[t] ?? 0);
-                const Icon = t === "water" ? Droplets : t === "bill" ? Receipt : t === "come" ? Hand : Sparkles;
-                return (
-                  <button
-                    key={t}
-                    onClick={() => sendServiceRequest(t)}
-                    disabled={cooling}
-                    className={`flex flex-col items-center gap-1 rounded-2xl px-2 py-4 text-[13px] font-bold sm:text-sm ${
-                      cooling
-                        ? "bg-green-100 text-green-700"
-                        : "bg-[#faf6ef] text-emerald-950 hover:bg-[#f5efe4]"
-                    }`}
-                  >
-                    <Icon className="h-6 w-6" />
-                    {cooling ? "Sent ✓" : SERVICE_LABELS[t]}
-                  </button>
-                );
-              })}
+                <UtensilsCrossed className="h-6 w-6 shrink-0" /> Order More Items
+              </Link>
+              {paid ? (
+                <div className="flex min-h-16 items-center justify-center gap-2 rounded-2xl bg-green-100 px-4 py-4 text-center font-extrabold text-green-800">
+                  <Check className="h-6 w-6 shrink-0" /> Payment Done
+                </div>
+              ) : (
+                <Link
+                  href={`/payment?table=${tableNum}&mode=dine-in`}
+                  className="flex min-h-16 items-center justify-center gap-2 rounded-2xl bg-[#8a6d1d] px-4 py-4 text-center font-extrabold text-white hover:bg-[#755c18]"
+                >
+                  <Receipt className="h-6 w-6 shrink-0" /> View Bill / Pay Now
+                </Link>
+              )}
+            </div>
+            <div className="mt-3 grid grid-cols-2 gap-3">
+              {renderServiceButton("clean")}
+              {renderServiceButton("bill")}
             </div>
             {sentServices.length > 0 && (
-              <p className="mt-3 text-center text-sm font-semibold text-green-700">
-                Request sent — staff is coming.
-              </p>
+              <p className="mt-3 text-center text-sm font-bold text-green-700">Request sent — staff is coming.</p>
             )}
-          </div>
+          </section>
         )}
 
-        {/* ============ STAFF SE BAAT KARO — live chat (Supabase) — DINE-IN ONLY ============ */}
-        {isDineIn && (
-          <div className="mt-3">
+        {/* ============ SERVED — enjoy, dessert, pay ============ */}
+        {isDineIn && isServed && !orderCancelled && (
+          <>
+            <section className="mt-6 rounded-3xl bg-green-50 p-6 text-center shadow-sm">
+              <span className="mx-auto flex h-16 w-16 items-center justify-center rounded-full bg-green-100">
+                <UtensilsCrossed className="h-8 w-8 text-green-700" />
+              </span>
+              <h2 className="mt-4 text-3xl font-extrabold text-green-900">Enjoy your meal!</h2>
+              <p className="mt-2 text-green-900">Your food is at Table {tableNum}.</p>
+
+              <div className="mt-6 rounded-3xl bg-white p-5 text-left shadow-sm">
+                <div className="flex items-start gap-3">
+                  <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-[#faf6ef] text-emerald-900">
+                    <CakeSlice className="h-6 w-6" />
+                  </span>
+                  <div>
+                    <h3 className="text-lg font-extrabold">Save room for dessert?</h3>
+                    <p className="mt-1 text-sm text-gray-600">
+                      Chocolate Cake, Cheesecake, or Ice Cream — a sweet finish to your meal.
+                    </p>
+                  </div>
+                </div>
+                <Link
+                  href={dessertHref}
+                  className="mt-4 flex w-full items-center justify-center gap-2 rounded-full border-2 border-emerald-900 bg-white px-6 py-3.5 font-extrabold text-emerald-900 hover:bg-[#faf6ef]"
+                >
+                  <CakeSlice className="h-5 w-5" /> See Desserts
+                </Link>
+              </div>
+
+              {paid ? (
+                <div className="mt-5 flex items-center justify-center gap-2 rounded-full bg-green-100 px-6 py-4 text-lg font-extrabold text-green-800">
+                  <Check className="h-6 w-6" /> Payment Done — Thank you!
+                </div>
+              ) : (
+                <Link
+                  href={`/payment?table=${tableNum}&mode=dine-in`}
+                  className="mt-5 flex w-full items-center justify-center gap-2 rounded-full bg-emerald-900 px-6 py-4 text-lg font-extrabold text-white shadow-md hover:bg-emerald-950"
+                >
+                  <Receipt className="h-6 w-6" /> Pay Bill
+                </Link>
+              )}
+            </section>
+
+            <section className="mt-6 rounded-3xl bg-white p-5 shadow-md sm:p-6">
+              <h2 className="text-xl font-extrabold">Need Anything Else?</h2>
+              <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                {(["water", "bill", "clean", "come"] as ServiceType[]).map((t) => renderServiceButton(t))}
+              </div>
+              {sentServices.length > 0 && (
+                <p className="mt-3 text-center text-sm font-bold text-green-700">Request sent — staff is coming.</p>
+              )}
+            </section>
+          </>
+        )}
+
+        {/* ============ TAKEAWAY / DELIVERY WAITING ACTIONS ============ */}
+        {!isDineIn && !isServed && !orderCancelled && (
+          <section className="mt-6 grid gap-3 sm:grid-cols-2">
+            <Link
+              href={reorderHref}
+              className="flex min-h-16 items-center justify-center gap-2 rounded-3xl bg-emerald-900 px-6 py-4 text-center font-extrabold text-white hover:bg-emerald-950"
+            >
+              <UtensilsCrossed className="h-6 w-6 shrink-0" /> Order More Items
+            </Link>
+            <div className="flex min-h-16 items-center justify-center gap-2 rounded-3xl bg-green-100 px-6 py-4 text-center font-extrabold text-green-800">
+              <Check className="h-6 w-6 shrink-0" /> Payment Done
+            </div>
+          </section>
+        )}
+
+        {/* ============ CHAT WITH STAFF — DINE-IN ONLY ============ */}
+        {isDineIn && !orderCancelled && (
+          <div className="mt-5">
             <Link
               href={`/chat?table=${tableNum}`}
               className="mx-auto flex w-fit items-center justify-center gap-2 rounded-full bg-emerald-900 px-10 py-3 font-bold text-white hover:bg-emerald-950"
             >
               <MessageCircle className="h-5 w-5" /> Chat with Staff
             </Link>
-            <p className="mt-2 text-center text-sm text-gray-500">
-              Need a bill, water, or anything else? Message staff.
-            </p>
           </div>
         )}
 
@@ -801,7 +916,7 @@ export default function TrackPage() {
               <div key={i} className="flex gap-4">
                 <div className="flex flex-col items-center">
                   <span
-                    className={`flex h-12 w-12 items-center justify-center rounded-full ${
+                    className={`flex h-14 w-14 items-center justify-center rounded-full ${
                       s.done
                         ? "bg-green-600 text-white"
                         : s.current
@@ -809,18 +924,18 @@ export default function TrackPage() {
                           : "bg-gray-200 text-gray-400"
                     }`}
                   >
-                    <Icon className="h-6 w-6" />
+                    <Icon className="h-7 w-7" />
                   </span>
                   {i < STEPS.length - 1 && (
                     <span className={`w-1 flex-1 ${s.done || s.current ? "bg-emerald-900" : "bg-gray-200"}`} style={{ minHeight: 32 }} />
                   )}
                 </div>
                 <div className="pb-8 pt-2">
-                  <p className={`text-lg font-bold ${s.current ? "text-emerald-900" : s.done ? "text-gray-900" : "text-gray-400"}`}>
+                  <p className={`text-xl font-extrabold ${s.current ? "text-emerald-900" : s.done ? "text-gray-900" : "text-gray-400"}`}>
                     {s.title}
                     {s.current && <span className="ml-2 rounded-full bg-[#f5efe4] px-2 py-0.5 text-xs font-bold text-emerald-950">LIVE</span>}
                   </p>
-                  <p className="text-sm text-gray-500">{s.desc}</p>
+                  <p className="text-base text-gray-600">{s.desc}</p>
                   <p className="mt-1 text-sm font-semibold text-gray-600">{s.time}</p>
                 </div>
               </div>
@@ -828,13 +943,13 @@ export default function TrackPage() {
           })}
         </div>
 
-        {/* ============ (c) GAME — Perfect Stop — DINE-IN ONLY ============ */}
-        {isDineIn && (
-        <div className="mt-6 rounded-2xl bg-white p-6 text-center shadow-md">
+        {/* ============ (c) GAME — Perfect Stop — DINE-IN, while waiting ============ */}
+        {isDineIn && !isServed && !orderCancelled && (
+        <div id="waiting-game" className="mt-6 scroll-mt-24 rounded-3xl bg-white p-6 text-center shadow-md">
           <span className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-[#f5efe4]">
             <Gamepad2 className="h-7 w-7 text-emerald-900" />
           </span>
-          <h2 className="mt-3 text-xl font-bold">Play While You Wait</h2>
+          <h2 className="mt-3 text-2xl font-extrabold">Play a Game While You Wait</h2>
           <p className="mt-1 text-sm text-gray-500">
             Win the game, get 10% off!
           </p>
@@ -1007,38 +1122,8 @@ export default function TrackPage() {
         </div>
         )}
 
-        {/* ============ (d) PAY BILL — DINE-IN ONLY (khane ke baad pay) ============ */}
-        {isDineIn && (
-          <>
-            {orderCancelled ? null : paid ? (
-              <div className="mt-6 flex items-start gap-3 rounded-2xl bg-[#faf6ef] p-4">
-                <ShieldCheck className="h-6 w-6 shrink-0 text-emerald-700" />
-                <div>
-                  <p className="inline-flex items-center gap-2 rounded-full bg-emerald-200 px-3 py-1 text-sm font-bold text-emerald-950">
-                    Payment: Verification Pending
-                  </p>
-                  <p className="mt-2 text-sm text-emerald-950">
-                    {isServed
-                      ? "Order is served — now the payment step. Show your payment screenshot at the counter; payment completes once verified."
-                      : "Show your payment screenshot at the counter — payment completes once verified."}
-                  </p>
-                </div>
-              </div>
-            ) : (
-              <div className="mt-6">
-                <Link
-                  href={`/payment?table=${tableNum}&mode=dine-in`}
-                  className="mx-auto flex w-fit items-center justify-center gap-2 rounded-full bg-emerald-900 px-10 py-4 text-lg font-bold text-white shadow-md hover:bg-emerald-950"
-                >
-                  <Receipt className="h-6 w-6" /> Pay Bill
-                </Link>
-              </div>
-            )}
-          </>
-        )}
-
         {/* ============ TAKEAWAY / DELIVERY — PAYMENT PEHLE HO CHUKI ============ */}
-        {!isDineIn && !orderCancelled && (
+        {!isDineIn && isServed && !orderCancelled && (
           <div className="mt-6 flex items-center justify-center gap-2 rounded-2xl bg-green-100 p-4 font-bold text-green-800">
             <Check className="h-6 w-6" /> Payment Done — Thank you!
           </div>

@@ -1,23 +1,23 @@
 "use client";
 import { Suspense, useEffect, useState } from "react";
-import { useSearchParams, useRouter } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import {
   fetchOrderById,
   findCurrentOrderId,
+  getStoredOrderId,
   updateOrderPayment,
   updateOrderStatus,
 } from "../../lib/supabase-orders";
+import { createServiceRequest } from "../../lib/supabase-requests";
 import {
   UtensilsCrossed,
   Receipt,
-  ArrowLeft,
   Banknote,
   CreditCard,
-  Check,
   CheckCircle2,
-  Info,
   Star,
+  Gift,
   HeartHandshake,
   Users,
   Home,
@@ -88,21 +88,11 @@ const SAMPLE_REVIEWS = [
 type MethodId = "cash" | "card";
 
 function methodsFor(mode: OrderMode): { id: MethodId; label: string; desc: string; icon: typeof Banknote }[] {
-  const cash =
-    mode === "dine-in"
-      ? { label: "Cash on Table", desc: "Pay cash at the table" }
-      : mode === "takeaway"
-        ? { label: "Cash on Pickup", desc: "Pay cash at the counter" }
-        : { label: "Cash on Delivery", desc: "Pay cash at home" };
-  const card =
-    mode === "dine-in"
-      ? { label: "Card on Table", desc: "Pay by card at the table" }
-      : mode === "takeaway"
-        ? { label: "Card on Pickup", desc: "Pay by card at the counter" }
-        : { label: "Card on Delivery", desc: "Pay by card at home" };
+  const where =
+    mode === "dine-in" ? "At your table" : mode === "takeaway" ? "At the counter" : "To the rider";
   return [
-    { id: "cash", label: cash.label, desc: cash.desc, icon: Banknote },
-    { id: "card", label: card.label, desc: card.desc, icon: CreditCard },
+    { id: "card", label: "Pay by Card", desc: where, icon: CreditCard },
+    { id: "cash", label: "Pay Cash", desc: where, icon: Banknote },
   ];
 }
 
@@ -110,7 +100,6 @@ function PaymentContent() {
   // Cart page se aaye table number aur mode — jaise /payment?table=5&mode=dine-in
   // Takeaway / Delivery me table nahi hota — sirf ?mode= aata hai
   const searchParams = useSearchParams();
-  const router = useRouter();
   const table = Number(searchParams.get("table")) || 5;
   const urlMode = searchParams.get("mode");
   const [mode, setMode] = useState<OrderMode>(
@@ -167,53 +156,67 @@ function PaymentContent() {
 
   // ---- Tip (optional) — ab payment page par chuna jata hai (default 0) — sab modes me ----
   const [tip, setTip] = useState(0);
-  const [showCustom, setShowCustom] = useState(false);
-  const [customTip, setCustomTip] = useState("");
 
   // ---- Split bill (default: 1 — akela) — SIRF DINE-IN ----
   const [split, setSplit] = useState(1);
 
   const [method, setMethod] = useState<MethodId>("cash");
   const [cashDone, setCashDone] = useState(false);
+  const [orderStatus, setOrderStatus] = useState<string | null>(null);
+
+  // Order served ho chuka hai ya nahi — served dine-in order payment ke baad
+  // poori tarah band karna hai, taake purana cart/order dobara na aaye.
+  useEffect(() => {
+    let alive = true;
+    try {
+      setOrderStatus(localStorage.getItem("bistro_order_status"));
+    } catch {
+      // ignore
+    }
+    void (async () => {
+      const id = getStoredOrderId();
+      if (!id) return;
+      const row = await fetchOrderById(id);
+      if (alive && row) setOrderStatus(row.status);
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   // ---- Feedback form (Payment Done ke baad) ----
   const [stars, setStars] = useState(0);
-  const [fbName, setFbName] = useState("");
-  const [fbComment, setFbComment] = useState("");
   const [feedbackSubmitted, setFeedbackSubmitted] = useState(false);
 
   const subtotal = orderItems.reduce((s, it) => s + it.price * it.qty, 0);
-  const service = 0;
   // Game reward subtotal par lagta hai — tip se pehle (10% ya 20%)
   const gameDiscount =
     gameReward === 10 || gameReward === 20 ? Math.round(subtotal * gameReward) / 100 : 0;
   // Delivery fee — SAMPLE: $35+ par FREE, warna $3.99 (sirf delivery mode)
   const deliveryFee = mode === "delivery" ? (subtotal - gameDiscount >= FREE_DELIVERY_ABOVE ? 0 : DELIVERY_FEE) : 0;
-  const total = subtotal - gameDiscount + service + tip + deliveryFee;
+  const total = subtotal - gameDiscount + tip + deliveryFee;
   // Har aik ka hissa (split bill — dine-in)
   const perPerson = split > 1 ? Math.round((total / split) * 100) / 100 : total;
 
   const methodLabel = METHODS.find((m) => m.id === method)?.label || "";
 
-  // ---- Tracking ka link — mode hamesha sath (table sirf dine-in me) ----
-  const trackHref = isDineIn ? `/track?table=${table}&mode=dine-in` : `/track?mode=${mode}`;
-  const cartHref = isDineIn ? `/cart?table=${table}&mode=dine-in` : `/cart?mode=${mode}`;
+  const mealComplete = isDineIn && (orderStatus === "served" || orderStatus === "paid");
+  const orderMoreHref = isDineIn ? `/menu?table=${table}` : `/menu?mode=${mode}`;
 
-  const handlePaymentDone = () => {
-    // Payment ho gayi — tracking page par Pay Bill chhup jaye, Verification Pending dikhe
+  const handlePaymentDone = (selectedMethod: MethodId) => {
+    const selectedLabel = METHODS.find((m) => m.id === selectedMethod)?.label || "";
+    const storedOrderId = getStoredOrderId();
+    setMethod(selectedMethod);
+
     try {
       localStorage.setItem("bistro_paid", "true");
       localStorage.setItem("bistro_order_mode", mode);
+      localStorage.setItem("bistro_payment_method", selectedLabel);
     } catch {
-      // localStorage na chale to bhi aage badho
+      // localStorage na chale to bhi payment flow aage badhe
     }
-    // Payment method save karo — kitchen history me dikhega (Cash / Card)
-    try {
-      localStorage.setItem("bistro_payment_method", methodLabel);
-    } catch {
-      // ignore
-    }
-    // History me isi table ka Served order "Paid" kar do (dine-in: serve ke baad pay)
+
+    // History me isi table ka Served order "Paid" kar do (dine-in)
     try {
       const raw = localStorage.getItem("bistro_order_history");
       const list = raw ? JSON.parse(raw) : null;
@@ -221,7 +224,7 @@ function PaymentContent() {
         for (let i = 0; i < list.length; i++) {
           if (list[i].table === table && list[i].status === "Served") {
             list[i].status = "Paid";
-            list[i].payment = methodLabel;
+            list[i].payment = selectedLabel;
             break;
           }
         }
@@ -230,361 +233,307 @@ function PaymentContent() {
     } catch {
       // history na ho to kuch nahi
     }
-    // Supabase row bhi update karo — kitchen/counter/owner ko payment pata chale
+
+    // Cart hamesha saaf karo — payment ke baad purana cart kabhi wapas nahi aana chahiye.
+    // Served dine-in meal mukammal ho to purane order ke keys bhi saaf karo.
+    // Takeaway/delivery ya abhi na serve hue dine-in order ka tracking data rehne do.
+    try {
+      ["bistro_cart", "bistro_levels", "bistro_instructions", "bistro_game_reward"].forEach((key) =>
+        localStorage.removeItem(key)
+      );
+      if (mealComplete) {
+        [
+          "bistro_placed_order",
+          "bistro_order_status",
+          "bistro_order_times",
+          "bistro_order_placed_at",
+          "bistro_order_instructions",
+          "bistro_order_cancelled",
+          "bistro_supabase_order_id",
+          "bistro_supabase_dismissed_id",
+        ].forEach((key) => localStorage.removeItem(key));
+      }
+    } catch {
+      // ignore
+    }
+
+    // Supabase row update karo — kitchen/counter/owner ko payment pata chale
     void (async () => {
-      const id = await findCurrentOrderId();
+      const id = storedOrderId || (await findCurrentOrderId());
       if (!id) return;
-      await updateOrderPayment(id, methodLabel);
-      // Dine-in: serve ke baad pay — served order ko paid karo (serve se pehle paid NAHI)
+      await updateOrderPayment(id, selectedLabel);
       if (isDineIn) {
         const row = await fetchOrderById(id);
         if (row && row.status === "served") await updateOrderStatus(id, "paid");
       }
     })();
-    // Cash / Card — payment counter/table par hoti hai, abhi "Order Confirm!" dikhao.
+
     setCashDone(true);
   };
 
   const handleFeedbackSubmit = () => {
-    if (stars === 0) return;
+    if (stars === 0 || feedbackSubmitted) return;
+
     // Review save karo — homepage par "Customer Reviews" me dikhegi
     try {
       const stored = localStorage.getItem("bistro_reviews");
       const existing = stored ? JSON.parse(stored) : null;
       const list = Array.isArray(existing) && existing.length > 0 ? existing : [...SAMPLE_REVIEWS];
       list.push({
-        name: fbName.trim() || "Guest",
+        name: "Guest",
         stars,
-        comment: fbComment.trim(),
+        comment: "",
         date: new Date().toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }),
       });
       localStorage.setItem("bistro_reviews", JSON.stringify(list));
     } catch {
       // localStorage na chale to bhi shukriya dikhao
     }
+
+    // 1-2 stars: staff ko foran alert bhejo, taake table par masla hal ho sake.
+    // Type column free text hai, is liye "low-rating" seedha save hota hai.
+    if (isDineIn && stars <= 2) {
+      void createServiceRequest(table, "low-rating", true);
+      try {
+        const raw = localStorage.getItem("bistro_service_requests");
+        const parsed = raw ? JSON.parse(raw) : null;
+        const list = Array.isArray(parsed) ? parsed : [];
+        const next = list.filter(
+          (r: any) => !(r && Number(r.table) === table && r.type === "low-rating")
+        );
+        next.push({
+          id: Date.now(),
+          table,
+          type: "low-rating",
+          time: new Date().toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }),
+        });
+        localStorage.setItem("bistro_service_requests", JSON.stringify(next));
+      } catch {
+        // Supabase request phir bhi bheji ja chuki hai
+      }
+    }
+
     setFeedbackSubmitted(true);
   };
 
-  // ============ CASH / CARD SUCCESS STATE — Cash ya Card + Confirm ============
+  // ============ THANK-YOU PAGE — payment ke baad ============
   if (cashDone) {
     return (
       <div className="min-h-screen bg-white text-gray-900">
         <header className="sticky top-0 z-50 bg-white shadow-sm">
-          <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-3">
-            <Link href="/" className="flex items-center gap-2 text-2xl font-bold text-emerald-900">
-              <img src="/bistro-logo.jpg" alt="Maple Street Bistro" className="h-10 w-10 rounded-full object-cover" /> Maple Street Bistro
-            </Link>
+          <div className="mx-auto flex max-w-6xl items-center px-4 py-3">
+            <div className="flex items-center gap-2 text-2xl font-bold text-emerald-900">
+              <img src="/bistro-logo.jpg" alt="Maple Street Bistro" className="h-10 w-10 rounded-full object-cover" />
+              Maple Street Bistro
+            </div>
           </div>
         </header>
-        <main className="mx-auto max-w-2xl px-4 py-8 text-center">
-          <span className="mx-auto flex h-20 w-20 items-center justify-center rounded-full bg-green-100">
-            <CheckCircle2 className="h-12 w-12 text-green-600" />
-          </span>
-          <h1 className="mt-6 text-3xl font-extrabold text-green-700">Order Confirm!</h1>
-          <p className="mt-3 text-lg text-gray-600">
-            Order #25 ·{" "}
-            {isDineIn
-              ? `Table ${table} · ${methodLabel}`
-              : mode === "takeaway"
-                ? `Takeaway · ${methodLabel}`
-                : `Delivery · ${methodLabel}`}{" "}
-            · ${(total).toFixed(2)}
-          </p>
 
-          {/* Logo — Thank-you card ke upar */}
-          <img
-            src="/bistro-logo.jpg"
-            alt="Maple Street Bistro"
-            className="mx-auto mt-6 h-20 w-20 rounded-full object-cover ring-2 ring-[#c9a227]"
-          />
-          {/* Shukriya card — payment ke baad */}
-          <div className="mt-4 rounded-2xl bg-[#12291e] p-6 text-center text-white shadow-md">
-            <UtensilsCrossed className="mx-auto h-10 w-10 text-[#c9a227]" />
-            <p className="mt-3 text-2xl font-extrabold">Thank you!</p>
-            <p className="mt-2 text-[#f5efe4]">
-              Your order is confirmed. We hope you love the food — please come again!
-            </p>
+        <main className="mx-auto max-w-2xl px-4 py-8">
+          <div className="text-center">
+            <span className="mx-auto flex h-20 w-20 items-center justify-center rounded-full bg-green-100">
+              <CheckCircle2 className="h-12 w-12 text-green-600" />
+            </span>
+            <h1 className="mt-5 text-4xl font-extrabold text-emerald-950">Thank you!</h1>
+            <p className="mt-2 text-lg text-gray-600">Payment done. We hope to see you again soon.</p>
           </div>
 
-          {/* Naram thank-you card — mode ke hisab se (Cash ya Card) */}
-          <div className="mt-6 rounded-2xl bg-green-50 p-6">
-            <p className="text-xl font-extrabold text-green-800">
-              {method === "card"
-                ? "Pay by card — Thank you!"
-                : isDineIn
-                  ? "Pay cash at the table — Thank you!"
-                  : mode === "takeaway"
-                    ? "Pay cash at the counter — Thank you!"
-                    : "Pay cash to the rider — Thank you!"}
+          {/* Receipt */}
+          <section className="mt-8 rounded-3xl bg-white p-6 shadow-md">
+            <h2 className="flex items-center gap-2 text-xl font-extrabold">
+              <Receipt className="h-6 w-6 text-emerald-900" /> Receipt
+            </h2>
+            <p className="mt-1 text-sm font-semibold text-gray-500">
+              {isDineIn ? `Table ${table}` : mode === "takeaway" ? "Takeaway" : "Delivery"} · {methodLabel}
             </p>
-            <p className="mt-2 text-green-800">
-              {method === "card"
-                ? isDineIn
-                  ? `Order is served — staff will bring the card machine to the table. Keep $${total.toFixed(2)} ready.`
-                  : mode === "takeaway"
-                    ? `Order is confirmed — being made. Once ready, show Order #25 at the counter and pay by card machine — keep $${total.toFixed(2)} ready.`
-                    : `Order is confirmed — being made. Pay by card machine when the rider arrives — keep $${total.toFixed(2)} ready.`
-                : isDineIn
-                  ? `Order is served — staff will collect cash at the table. Keep $${total.toFixed(2)} ready.`
-                  : mode === "takeaway"
-                    ? `Order is confirmed — being made. Once ready, show Order #25 at the counter and pay cash — keep $${total.toFixed(2)} ready.`
-                    : `Order is confirmed — being made. Pay cash when the rider arrives — keep $${total.toFixed(2)} ready.`}
-            </p>
-          </div>
+            <ul className="mt-5 space-y-3">
+              {orderItems.map((it, i) => (
+                <li key={i} className="flex items-baseline justify-between gap-4">
+                  <span>
+                    <span className="font-bold">{it.qty} × {it.name}</span>
+                    <span className="block text-sm text-gray-500">${it.price.toFixed(2)} each</span>
+                  </span>
+                  <span className="font-bold">${(it.price * it.qty).toFixed(2)}</span>
+                </li>
+              ))}
+            </ul>
+            <div className="mt-5 space-y-2 border-t pt-4">
+              <p className="flex justify-between"><span className="text-gray-600">Subtotal</span><span className="font-semibold">${subtotal.toFixed(2)}</span></p>
+              {gameDiscount > 0 && (
+                <p className="flex justify-between font-bold text-green-600">
+                  <span>Game reward ({gameReward}%)</span><span>-${gameDiscount.toFixed(2)}</span>
+                </p>
+              )}
+              {mode === "delivery" && (
+                <p className="flex justify-between">
+                  <span className="text-gray-600">Delivery fee</span>
+                  <span className="font-semibold">{deliveryFee === 0 ? "FREE" : `$${deliveryFee.toFixed(2)}`}</span>
+                </p>
+              )}
+              <p className="flex justify-between"><span className="text-gray-600">Tip</span><span className="font-semibold">${tip.toFixed(2)}</span></p>
+              <p className="flex justify-between border-t pt-3 text-xl font-extrabold">
+                <span>Total paid</span><span className="text-emerald-900">${total.toFixed(2)}</span>
+              </p>
+              {isDineIn && split > 1 && (
+                <p className="text-right text-sm font-semibold text-gray-500">
+                  Split {split} ways · ${perPerson.toFixed(2)} each
+                </p>
+              )}
+            </div>
+          </section>
 
-          {/* ============ FEEDBACK FORM — SIRF DINE-IN (order mil gaya, is liye abhi feedback theek hai) ============ */}
-          {/* Takeaway / Delivery me order abhi mila hi nahi — wahan feedback tracking page par order milne ke baad aayegi. */}
-          {isDineIn && (
-          <div className="mt-6 rounded-2xl bg-white p-6 text-center shadow-md">
-            <h2 className="text-xl font-bold">Your feedback — how was your meal?</h2>
+          {/* Star rating */}
+          <section className="mt-6 rounded-3xl bg-white p-6 text-center shadow-md">
+            <h2 className="text-xl font-extrabold">How was your meal?</h2>
             {feedbackSubmitted ? (
-              <p className="mt-4 rounded-xl bg-green-100 p-4 font-bold text-green-700">
-                Thank you! Your review is now on the website.
+              <p className="mt-4 rounded-2xl bg-green-100 p-4 font-bold text-green-800">
+                {isDineIn && stars <= 2
+                  ? "Sorry about that — we've let our staff know."
+                  : "Thank you for your rating!"}
               </p>
             ) : (
               <>
-                <div className="mt-4 flex justify-center gap-2">
+                <div className="mt-4 flex justify-center gap-1">
                   {[1, 2, 3, 4, 5].map((n) => (
-                    <button key={n} onClick={() => setStars(n)} aria-label={`${n} star`} className="p-1">
-                      <Star
-                        className={`h-10 w-10 ${
-                          n <= stars ? "fill-yellow-400 text-yellow-400" : "fill-gray-200 text-gray-300"
-                        }`}
-                      />
+                    <button
+                      key={n}
+                      onClick={() => setStars(n)}
+                      aria-label={`${n} star${n === 1 ? "" : "s"}`}
+                      className="rounded-full p-1"
+                    >
+                      <Star className={`h-11 w-11 ${n <= stars ? "fill-yellow-400 text-yellow-400" : "fill-gray-200 text-gray-300"}`} />
                     </button>
                   ))}
                 </div>
-                <p className="mt-2 text-sm text-gray-500">
-                  {stars === 0
-                    ? "Tap a star — 1 to 5"
-                    : stars <= 2
-                      ? "Sorry! We'll do better next time."
-                      : stars === 3
-                        ? "It was okay — Thank you!"
-                        : stars === 4
-                          ? "Very good — Thank you!"
-                          : "Amazing! Thank you!"}
+                <p className="mt-2 min-h-6 text-sm font-semibold text-gray-500">
+                  {stars === 0 ? "Tap a star to rate us" : stars <= 2 ? "Sorry — tell us with your rating" : stars === 3 ? "It was okay" : stars === 4 ? "Very good" : "Amazing!"}
                 </p>
-                <input
-                  type="text"
-                  value={fbName}
-                  onChange={(e) => setFbName(e.target.value)}
-                  placeholder="Your name — e.g. Ahmed"
-                  className="mt-4 w-full rounded-2xl border-2 border-gray-200 p-3 outline-none focus:border-emerald-900"
-                />
-                <textarea
-                  value={fbComment}
-                  onChange={(e) => setFbComment(e.target.value)}
-                  placeholder="Want to say something? — e.g. the burger was so tasty..."
-                  rows={3}
-                  className="mt-3 w-full rounded-2xl border-2 border-gray-200 p-3 text-left outline-none focus:border-emerald-900"
-                />
                 <button
                   onClick={handleFeedbackSubmit}
                   disabled={stars === 0}
-                  className={`mt-4 w-full rounded-full px-6 py-3 font-bold text-white ${
+                  className={`mt-4 w-full rounded-full px-6 py-3.5 font-extrabold text-white ${
                     stars === 0 ? "cursor-not-allowed bg-gray-300" : "bg-emerald-900 hover:bg-emerald-950"
                   }`}
                 >
-                  Submit Feedback
+                  Submit Rating
                 </button>
-                {stars === 0 && (
-                  <p className="mt-2 text-sm text-gray-500">Choose a star first, then tap Submit.</p>
-                )}
               </>
             )}
+          </section>
+
+          {/* Next-visit offer */}
+          <section className="mt-6 rounded-3xl bg-[#12291e] p-6 text-center text-white shadow-md">
+            <Gift className="mx-auto h-10 w-10 text-[#c9a227]" />
+            <h2 className="mt-3 text-2xl font-extrabold">Come back soon — 10% off your next visit</h2>
+            <p className="mx-auto mt-4 w-fit rounded-2xl border-2 border-dashed border-[#c9a227] px-6 py-3 text-2xl font-extrabold tracking-widest text-[#f5efe4]">
+              MAPLE10
+            </p>
+            <p className="mt-3 text-sm text-[#f5efe4]/80">Sample offer — show this code on your next visit.</p>
+          </section>
+
+          <div className="mt-8 grid gap-3 sm:grid-cols-2">
+            <Link
+              href={orderMoreHref}
+              className="flex items-center justify-center gap-2 rounded-full bg-emerald-900 px-6 py-4 text-lg font-extrabold text-white hover:bg-emerald-950"
+            >
+              <UtensilsCrossed className="h-5 w-5" /> Order More
+            </Link>
+            <Link
+              href="/"
+              className="flex items-center justify-center gap-2 rounded-full border-2 border-emerald-900 bg-white px-6 py-4 text-lg font-extrabold text-emerald-900 hover:bg-[#faf6ef]"
+            >
+              <Home className="h-5 w-5" /> Done
+            </Link>
           </div>
-          )}
-
-          {/* Back to Home — payment ke baad */}
-          <Link
-            href="/"
-            className="mx-auto mt-6 flex w-fit items-center justify-center gap-2 rounded-full border-2 border-emerald-900 bg-white px-10 py-3 font-bold text-emerald-900 hover:bg-[#faf6ef]"
-          >
-            <Home className="h-5 w-5" /> Back to Home
-          </Link>
-
         </main>
       </div>
     );
   }
 
-
   return (
     <div className="min-h-screen bg-white text-gray-900">
-      {/* ============ NAVBAR ============ */}
       <header className="sticky top-0 z-50 bg-white shadow-sm">
-        <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-3">
-          <Link href="/" className="flex items-center gap-2 text-2xl font-bold text-emerald-900">
-            <img src="/bistro-logo.jpg" alt="Maple Street Bistro" className="h-10 w-10 rounded-full object-cover" /> Maple Street Bistro
-          </Link>
-          <Link href={cartHref} className="flex items-center gap-1 font-semibold hover:text-emerald-900">
-            <ArrowLeft className="h-5 w-5" /> Back to Order
-          </Link>
+        <div className="mx-auto flex max-w-6xl items-center px-4 py-3">
+          <div className="flex items-center gap-2 text-2xl font-bold text-emerald-900">
+            <img src="/bistro-logo.jpg" alt="Maple Street Bistro" className="h-10 w-10 rounded-full object-cover" />
+            Maple Street Bistro
+          </div>
         </div>
       </header>
 
       <main className="mx-auto max-w-2xl px-4 py-8">
-        <h1 className="flex items-center gap-2 text-3xl font-bold">
-          <Receipt className="h-8 w-8 text-emerald-900" /> Payment
+        <h1 className="flex items-center gap-2 text-3xl font-extrabold">
+          <Receipt className="h-8 w-8 text-emerald-900" /> Your Bill
         </h1>
-        <p className="mt-1 text-gray-600">
-          {isDineIn
-            ? `Table ${table} · Order #25 — order is served, now pay the bill.`
-            : mode === "takeaway"
-              ? "Takeaway · Order #25 — pay first, then pick up from the counter."
-              : "Delivery · Order #25 — pay first, then the rider brings it home."}
+        <p className="mt-1 font-semibold text-gray-600">
+          {isDineIn ? `Table ${table}` : mode === "takeaway" ? "Takeaway" : "Delivery"}
         </p>
 
-        {/* ============ MANUAL PAYMENT NOTE ============ */}
-        <div className="mt-6 flex gap-3 rounded-2xl bg-[#faf6ef] p-4 text-sm text-emerald-950">
-          <Info className="h-5 w-5 shrink-0 text-emerald-700" />
-          <p>
-            <span className="font-bold">Payment is simple</span> — pay cash or by card
-            at the table, counter, or to the rider. No online payment needed
-            on the website.
-          </p>
-        </div>
-
-        {/* ============ ORDER SUMMARY ============ */}
-        <div className="mt-6 rounded-2xl bg-white p-6 shadow-md">
-          <h2 className="text-xl font-bold">Order Summary</h2>
-          <ul className="mt-4 space-y-4">
+        {/* Bill */}
+        <section className="mt-6 rounded-3xl bg-white p-6 shadow-md">
+          <ul className="space-y-3">
             {orderItems.map((it, i) => (
-              <li key={i} className="flex items-center gap-4">
-                <img src={it.img} alt={it.name} className="h-16 w-16 rounded-xl object-cover" />
-                <div className="flex-1">
-                  <p className="font-bold">{it.name}</p>
-                  <p className="text-sm text-gray-500">${(it.price).toFixed(2)} × {it.qty}</p>
-                </div>
-                <p className="font-bold">${(it.price * it.qty).toFixed(2)}</p>
+              <li key={i} className="flex items-baseline justify-between gap-4">
+                <span>
+                  <span className="font-bold">{it.qty} × {it.name}</span>
+                  <span className="block text-sm text-gray-500">${it.price.toFixed(2)} each</span>
+                </span>
+                <span className="font-bold">${(it.price * it.qty).toFixed(2)}</span>
               </li>
             ))}
           </ul>
-          <div className="mt-4 space-y-2 border-t pt-4">
-            <p className="flex justify-between"><span className="text-gray-600">Subtotal</span><span className="font-semibold">${(subtotal).toFixed(2)}</span></p>
-            {gameReward > 0 && (
-              <p className="flex justify-between font-bold text-green-600"><span>Game reward ({gameReward}%)</span><span>-${(gameDiscount).toFixed(2)}</span></p>
+          <div className="mt-5 space-y-2 border-t pt-4">
+            <p className="flex justify-between"><span className="text-gray-600">Subtotal</span><span className="font-semibold">${subtotal.toFixed(2)}</span></p>
+            {gameDiscount > 0 && (
+              <p className="flex justify-between font-bold text-green-600">
+                <span>Game reward ({gameReward}%)</span><span>-${gameDiscount.toFixed(2)}</span>
+              </p>
             )}
             {mode === "delivery" && (
               <p className="flex justify-between">
                 <span className="text-gray-600">Delivery fee</span>
-                <span className="font-semibold text-emerald-900">{deliveryFee === 0 ? "FREE" : `$${deliveryFee.toFixed(2)}`}</span>
+                <span className="font-semibold">{deliveryFee === 0 ? "FREE" : `$${deliveryFee.toFixed(2)}`}</span>
               </p>
             )}
-            <p className="flex justify-between"><span className="text-gray-600">Service charges</span><span className="font-semibold text-green-600">Free</span></p>
-            <p className="flex justify-between"><span className="text-gray-600">Tip</span><span className="font-semibold">{tip > 0 ? `$${tip.toFixed(2)}` : "—"}</span></p>
-            <p className="flex justify-between border-t pt-3 text-lg font-bold">
-              <span>Total</span>
-              <span className="text-emerald-900">${(total).toFixed(2)}</span>
+            <p className="flex justify-between"><span className="text-gray-600">Tip</span><span className="font-semibold">${tip.toFixed(2)}</span></p>
+            <p className="flex justify-between border-t pt-3 text-xl font-extrabold">
+              <span>Total</span><span className="text-emerald-900">${total.toFixed(2)}</span>
             </p>
           </div>
-        </div>
+        </section>
 
-        {/* ============ PAYMENT METHODS ============ */}
-        <h2 className="mt-8 text-xl font-bold">Choose Payment Method</h2>
-        <div className="mt-4 space-y-2">
-          {METHODS.map((m) => {
-            const Icon = m.icon;
-            const selected = method === m.id;
-            return (
-              <button
-                key={m.id}
-                onClick={() => setMethod(m.id)}
-                className={`flex w-full items-center gap-3 rounded-2xl border-2 p-4 text-left ${
-                  selected ? "border-emerald-900 bg-[#faf6ef]" : "border-gray-200 hover:border-emerald-300"
-                }`}
-              >
-                <span className={`flex h-12 w-12 items-center justify-center rounded-full ${selected ? "bg-emerald-900 text-white" : "bg-gray-100 text-gray-600"}`}>
-                  <Icon className="h-6 w-6" />
-                </span>
-                <span className="flex-1">
-                  <span className="block font-bold">{m.label}</span>
-                  <span className="block text-sm text-gray-500">{m.desc}</span>
-                </span>
-                {selected && (
-                  <span className="flex h-6 w-6 items-center justify-center rounded-full bg-emerald-900 text-white">
-                    <Check className="h-4 w-4" />
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-
-        {method === "cash" && (
-          <div className="mt-4 flex gap-3 rounded-2xl bg-green-50 p-4 text-sm text-green-900">
-            <Check className="h-5 w-5 shrink-0 text-green-600" />
-            <p>
-              {isDineIn
-                ? `Nothing to do — staff will collect cash at the table when your order arrives. Keep $${total.toFixed(2)} ready.`
-                : mode === "takeaway"
-                  ? `Nothing to do — show Order #25 at the counter and pay cash. Keep $${total.toFixed(2)} ready.`
-                  : `Nothing to do — pay cash when the rider arrives. Keep $${total.toFixed(2)} ready.`}
-            </p>
-          </div>
-        )}
-        {method === "card" && (
-          <div className="mt-4 flex gap-3 rounded-2xl bg-blue-50 p-4 text-sm text-blue-900">
-            <Check className="h-5 w-5 shrink-0 text-blue-600" />
-            <p>
-              {isDineIn
-                ? `Staff will bring the card machine when your order arrives — pay $${total.toFixed(2)} by card then.`
-                : mode === "takeaway"
-                  ? `Pay $${total.toFixed(2)} by card machine at the counter when you pick up.`
-                  : `The rider brings the card machine — pay $${total.toFixed(2)} by card at home.`}
-            </p>
-          </div>
-        )}
-
-        {/* ============ TIP (OPTIONAL) — payment ke waqt (sab modes me) ============ */}
-        <div className="mt-6 rounded-2xl bg-white p-6 shadow-md">
-          <h2 className="flex items-center gap-2 text-xl font-bold">
-            <HeartHandshake className="h-6 w-6 text-emerald-900" /> Tip (optional)
+        {/* Tip */}
+        <section className="mt-6 rounded-3xl bg-white p-6 shadow-md">
+          <h2 className="flex items-center gap-2 text-xl font-extrabold">
+            <HeartHandshake className="h-6 w-6 text-emerald-900" /> Add a tip?
           </h2>
-          <p className="mt-1 text-sm text-gray-500">A thank-you for the staff — completely optional.</p>
-          <div className="mt-3 flex flex-wrap gap-2">
+          <div className="mt-4 grid grid-cols-4 gap-2">
             {TIP_OPTIONS.map((t) => (
               <button
                 key={t}
-                onClick={() => { setTip(t); setShowCustom(false); setCustomTip(""); }}
-                className={`rounded-full px-4 py-3 font-bold ${tip === t && !showCustom ? "bg-emerald-900 text-white" : "bg-gray-100 hover:bg-[#f5efe4]"}`}
+                onClick={() => setTip(t)}
+                className={`rounded-full px-3 py-3.5 font-extrabold ${
+                  tip === t ? "bg-emerald-900 text-white" : "bg-gray-100 hover:bg-[#f5efe4]"
+                }`}
               >
-                ${(t).toFixed(2)}
+                ${t}
               </button>
             ))}
-            <button
-              onClick={() => setShowCustom(true)}
-              className={`rounded-full px-4 py-3 font-bold ${showCustom ? "bg-emerald-900 text-white" : "bg-gray-100 hover:bg-[#f5efe4]"}`}
-            >
-              Custom
-            </button>
           </div>
-          {showCustom && (
-            <input
-              type="number"
-              min={0}
-              value={customTip}
-              onChange={(e) => { setCustomTip(e.target.value); setTip(Number(e.target.value) || 0); }}
-              placeholder="Enter your own tip — e.g. 3"
-              className="mt-3 w-full rounded-2xl border-2 border-gray-200 p-3 outline-none focus:border-emerald-900"
-            />
-          )}
-        </div>
+        </section>
 
-        {/* ============ SPLIT BILL — SIRF DINE-IN ============ */}
+        {/* Split bill — dine-in only */}
         {isDineIn && (
-          <div className="mt-6 rounded-2xl bg-white p-6 shadow-md">
-            <h2 className="flex items-center gap-2 text-xl font-bold">
-              <Users className="h-6 w-6 text-emerald-900" /> Split Bill
+          <section className="mt-6 rounded-3xl bg-white p-6 shadow-md">
+            <h2 className="flex items-center gap-2 text-xl font-extrabold">
+              <Users className="h-6 w-6 text-emerald-900" /> Split the bill?
             </h2>
-            <p className="mt-1 text-sm text-gray-500">How many people are splitting the bill?</p>
-            <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
               {SPLIT_OPTIONS.map((n) => (
                 <button
                   key={n}
                   onClick={() => setSplit(n)}
-                  className={`rounded-full px-3 py-3 font-bold ${
+                  className={`rounded-full px-3 py-3.5 font-extrabold ${
                     split === n ? "bg-emerald-900 text-white" : "bg-gray-100 hover:bg-[#f5efe4]"
                   }`}
                 >
@@ -593,25 +542,35 @@ function PaymentContent() {
               ))}
             </div>
             {split > 1 && (
-              <p className="mt-3 rounded-xl bg-[#faf6ef] p-3 text-center font-bold text-emerald-950">
-                Each person's share: ${(perPerson).toFixed(2)} ({split} × ${(perPerson).toFixed(2)} = ${(total).toFixed(2)})
+              <p className="mt-4 rounded-2xl bg-[#faf6ef] p-3 text-center font-extrabold text-emerald-950">
+                ${perPerson.toFixed(2)} each
               </p>
             )}
-          </div>
+          </section>
         )}
 
-        {/* ============ PAYMENT DONE / CONFIRM ============ */}
-        <button
-          onClick={handlePaymentDone}
-          className="mx-auto mt-8 flex w-fit items-center justify-center gap-2 rounded-full bg-emerald-900 px-10 py-4 text-lg font-bold text-white hover:bg-emerald-950"
-        >
-          <Check className="h-6 w-6" /> {`Confirm Order · $${total.toFixed(2)}`}
-        </button>
-        <p className="mt-3 text-center text-sm text-gray-500">
-          {isDineIn
-            ? "Confirm and payment completes — then live tracking shows."
-            : "Confirm and your order goes to the kitchen — then live tracking shows."}
-        </p>
+        {/* Pay */}
+        <div className="mt-8 grid gap-3 sm:grid-cols-2">
+          {METHODS.map((m) => {
+            const Icon = m.icon;
+            return (
+              <button
+                key={m.id}
+                onClick={() => handlePaymentDone(m.id)}
+                className={`flex min-h-24 flex-col items-center justify-center gap-1 rounded-3xl px-6 py-5 text-white shadow-md ${
+                  m.id === "card" ? "bg-emerald-900 hover:bg-emerald-950" : "bg-[#8a6d1d] hover:bg-[#755c18]"
+                }`}
+              >
+                <span className="flex items-center gap-2 text-xl font-extrabold">
+                  <Icon className="h-7 w-7" /> {m.label}
+                </span>
+                <span className="text-sm font-semibold text-white/85">
+                  {m.desc} · ${total.toFixed(2)}
+                </span>
+              </button>
+            );
+          })}
+        </div>
       </main>
     </div>
   );

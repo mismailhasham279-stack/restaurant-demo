@@ -1,9 +1,9 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { ChefHat, Clock, Flame, Check, BellRing, Bell, Trash2, Volume2, VolumeX, Timer, AlertTriangle, Droplets, Sparkles, Receipt, LayoutDashboard } from "lucide-react";
+import { ChefHat, Clock, Flame, Check, BellRing, Bell, Trash2, Volume2, VolumeX, Timer, AlertTriangle, Droplets, Sparkles, Receipt, LayoutDashboard, MessageCircle, X } from "lucide-react";
 import ChatBox from "../../components/ChatBox";
-import { isSupabaseConfigured } from "../../lib/supabase";
+import { isSupabaseConfigured, supabase, type ChatMessage } from "../../lib/supabase";
 import {
   fetchActiveOrders,
   getDismissedOrderIds,
@@ -520,6 +520,7 @@ function speakRequest(table: number, type: ServiceType) {
   // 2 files ke naam me ".mp3" se pehle space hai ("COME TABLE THREE .mp3",
   // "TABLE SAAF ONE .mp3") — dono spelling try karo, rename ki zaroorat nahi.
   else if (type === "come") speakText(`Table ${table} is calling the waiter`, `Table ${table} is calling the waiter`, [voicePath(`COME TABLE ${w}`), voicePath(`COME TABLE ${w} `)]);
+  else if (type === "low-rating") speakText(`Table ${table} gave a low rating. Please check the table.`, `Table ${table} gave a low rating. Please check the table.`);
   else speakText(`Table ${table} needs cleaning`, `Table ${table} needs cleaning`, [voicePath(`TABLE SAAF ${w}`), voicePath(`TABLE SAAF ${w} `)]);
 }
 
@@ -635,6 +636,8 @@ function OrderCard({
   customer,
   countdownMs,
   instructions,
+  unreadCount,
+  onChat,
 }: {
   title: string;
   table: number;
@@ -651,6 +654,8 @@ function OrderCard({
   customer?: Customer;
   countdownMs?: number | null;
   instructions?: string | null;
+  unreadCount?: number;
+  onChat?: () => void;
 }) {
   const action = nextAction(step, mode);
   return (
@@ -759,12 +764,16 @@ function OrderCard({
         <Clock className="h-4 w-4" /> {time}
       </p>
 
-      <button
-        onClick={onNext}
-        className={`mt-4 flex w-full items-center justify-center gap-2 rounded-full px-4 py-2.5 text-sm font-bold text-white ${action.color}`}
-      >
-        <ActionIcon icon={action.icon} /> {action.label}
-      </button>
+      <div className="mt-4 flex gap-2">
+        <button
+          onClick={onNext}
+          className={`flex flex-1 items-center justify-center gap-2 rounded-full px-4 py-2.5 text-sm font-bold text-white ${action.color}`}
+        >
+          <ActionIcon icon={action.icon} /> {action.label}
+        </button>
+        {/* Chat isi table ke card par — naya message aaye to badge yahi dikhega */}
+        {onChat && <ChatButton unread={unreadCount || 0} onClick={onChat} />}
+      </div>
       {note && <p className="mt-3 text-center text-sm font-semibold text-green-700">{note}</p>}
     </div>
   );
@@ -773,7 +782,7 @@ function OrderCard({
 // ---- Service requests — customer ki table se Pani / Bill / Table saaf ----
 // localStorage "bistro_service_requests": [{ id, table, type, time }]
 // Track page se aati hain, kitchen/counter "Ho gaya" dabate hi khatam hoti hain.
-type ServiceType = "water" | "bill" | "clean" | "come";
+type ServiceType = "water" | "bill" | "clean" | "come" | "low-rating";
 type ServiceRequest = { id: number | string; table: number; type: ServiceType; time: string };
 const SERVICE_KEY = "bistro_service_requests";
 const SERVICE_LABELS: Record<ServiceType, string> = {
@@ -781,6 +790,7 @@ const SERVICE_LABELS: Record<ServiceType, string> = {
   bill: "Bill please",
   clean: "Clean table",
   come: "Call waiter",
+  "low-rating": "Low rating — check table",
 };
 
 function readServiceRequests(): ServiceRequest[] {
@@ -791,11 +801,119 @@ function readServiceRequests(): ServiceRequest[] {
     return list.filter(
       (r: any) =>
         r && typeof r.id === "number" && Number(r.table) > 0 &&
-        (r.type === "water" || r.type === "bill" || r.type === "clean" || r.type === "come")
+        (r.type === "water" || r.type === "bill" || r.type === "clean" || r.type === "come" || r.type === "low-rating")
     );
   } catch {
     return [];
   }
+}
+
+
+// ---- Table chat unread — kis table ka naya message aaya hai ----
+// Chat ab page ke neeche nahi hai: har order/table card par apna Chat
+// button hai. Naya customer message aaye to USI table ke card par laal
+// badge aa jata hai. Chat kholte hi badge saaf ho jata hai. Koi
+// auto-switch nahi — screen kahin nahi bhaagti, staff jahan hai wahi rehta hai.
+function useTableChatUnread(channelName: string) {
+  const [openChatTable, setOpenChatTable] = useState<number | null>(null);
+  const [unreadByTable, setUnreadByTable] = useState<Record<number, number>>({});
+  const openChatTableRef = useRef<number | null>(null);
+  // Page khulne se pehle ke messages "dekhe hue" hain — badge sirf naye par
+  const baselineMaxIdRef = useRef<number | null>(null);
+  const processedIdsRef = useRef<Set<number>>(new Set());
+
+  const handleIncoming = (msg: ChatMessage) => {
+    if (msg.sender !== "customer") return;
+    if (baselineMaxIdRef.current === null || msg.id <= baselineMaxIdRef.current) return;
+    if (processedIdsRef.current.has(msg.id)) return;
+    processedIdsRef.current.add(msg.id);
+    // Us table ki chat khuli hai — message wahi dikh raha hai, badge nahi
+    if (openChatTableRef.current === msg.table_number) return;
+    setUnreadByTable((prev) => ({ ...prev, [msg.table_number]: (prev[msg.table_number] || 0) + 1 }));
+  };
+
+  useEffect(() => {
+    if (!supabase) return;
+    const client = supabase;
+    let alive = true;
+    const baseline = async () => {
+      const { data } = await client
+        .from("restaurant_chat_messages")
+        .select("id")
+        .eq("sender", "customer")
+        .order("id", { ascending: false })
+        .limit(1);
+      if (!alive) return;
+      baselineMaxIdRef.current = data && data.length > 0 ? data[0].id : 0;
+    };
+    void baseline();
+    const channel = client
+      .channel(channelName)
+      .on(
+        "postgres_changes",
+        { event: "INSERT", schema: "public", table: "restaurant_chat_messages" },
+        (payload) => {
+          if (alive) handleIncoming(payload.new as ChatMessage);
+        },
+      )
+      .subscribe();
+    // Polling fallback — realtime na chale to har 3 second me naye message dekho
+    const poll = setInterval(async () => {
+      if (baselineMaxIdRef.current === null) return;
+      const { data } = await client
+        .from("restaurant_chat_messages")
+        .select("*")
+        .eq("sender", "customer")
+        .gt("id", baselineMaxIdRef.current)
+        .order("id", { ascending: false })
+        .limit(50);
+      if (!alive || !data) return;
+      for (const row of [...(data as ChatMessage[])].reverse()) handleIncoming(row);
+    }, 3000);
+    return () => {
+      alive = false;
+      client.removeChannel(channel);
+      clearInterval(poll);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [channelName]);
+
+  const openChat = (table: number) => {
+    openChatTableRef.current = table;
+    setOpenChatTable(table);
+    setUnreadByTable((prev) => ({ ...prev, [table]: 0 }));
+  };
+  const closeChat = () => {
+    openChatTableRef.current = null;
+    setOpenChatTable(null);
+  };
+  const totalUnread = Object.values(unreadByTable).reduce((s, n) => s + n, 0);
+  return { openChatTable, unreadByTable, totalUnread, openChat, closeChat };
+}
+
+// ---- Chat button — card par, naya message ho to laal badge ke sath ----
+function ChatButton({ unread, onClick }: { unread: number; onClick: () => void }) {
+  return (
+    <button
+      onClick={(e) => {
+        e.stopPropagation();
+        onClick();
+      }}
+      className={`relative flex shrink-0 items-center gap-1.5 rounded-full px-4 py-2.5 text-sm font-bold ${
+        unread > 0
+          ? "bg-red-500 text-white hover:bg-red-600"
+          : "bg-[#f5efe4] text-emerald-950 hover:bg-[#efe6d4]"
+      }`}
+      title={unread > 0 ? `${unread} new message${unread > 1 ? "s" : ""} — tap to open chat` : "Chat with this table"}
+    >
+      <MessageCircle className="h-5 w-5" /> Chat
+      {unread > 0 && (
+        <span className="absolute -right-1 -top-1 flex h-6 min-w-[24px] items-center justify-center rounded-full bg-white px-1 text-xs font-extrabold text-red-600 ring-2 ring-red-500">
+          {unread}
+        </span>
+      )}
+    </button>
+  );
 }
 
 export default function KitchenPage() {
@@ -904,7 +1022,7 @@ export default function KitchenPage() {
       const list: ServiceRequest[] = rows.map((r) => ({
         id: r.id,
         table: r.table_number,
-        type: (r.type === "water" || r.type === "bill" || r.type === "clean" || r.type === "come"
+        type: (r.type === "water" || r.type === "bill" || r.type === "clean" || r.type === "come" || r.type === "low-rating"
           ? r.type
           : "water") as ServiceType,
         time: new Date(r.created_at).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }),
@@ -959,10 +1077,13 @@ export default function KitchenPage() {
     }
   };
 
-  // ---- Chat — live table se staff chat (Supabase) ----
-  // Chat wali table — live order aaye to us ki table khud lag jati hai,
-  // warna neeche buttons se koi bhi table chuno.
-  const [chatTable, setChatTable] = useState(5);
+  // ---- Chat — har order card par apna Chat button + unread badge ----
+  // Page ke neeche alag chat section NAHI hai. Jis table ka message aaye,
+  // usi ke card par badge aata hai; Chat dabao to usi table ki chat khulti hai.
+  const { openChatTable, unreadByTable, totalUnread, openChat, closeChat } =
+    useTableChatUnread("bistro-kitchen-chat-unread");
+  // Header wala Chats button — un tables ke liye jin ka abhi live order card nahi hai
+  const [showChatList, setShowChatList] = useState(false);
   const [staffName, setStaffName] = useState("Kitchen");
   useEffect(() => {
     try {
@@ -1211,13 +1332,8 @@ export default function KitchenPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sbTick]);
 
-  // ---- Live orders aaye to chat bhi naye order ki table par chala jaye ----
-  // (Manual table select tab bhi rehta hai — live table tab badalti hai jab order badle.)
+  // Sab se naya live order — Test Voice button ke liye
   const newestView = liveViews.length > 0 ? liveViews[liveViews.length - 1] : null;
-  useEffect(() => {
-    if (newestView) setChatTable(newestView.table);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveViews]);
 
   // ---- Aik order ka status badlo — tracking page par bhi waisa hi dikhega ----
   const setOrderStatus = (view: LiveView, s: LiveStatus) => {
@@ -1432,12 +1548,65 @@ export default function KitchenPage() {
               </span>
               LIVE · {liveViews.length > 0 ? `${liveViews.length} order${liveViews.length > 1 ? "s" : ""}` : "No orders"}
             </p>
+            {/* ---- Chats — kis table ka naya message aaya hai (badge ke sath) ---- */}
+            <div className="relative">
+              <button
+                onClick={() => setShowChatList((v) => !v)}
+                className="relative flex items-center gap-2 rounded-full bg-emerald-900 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-950"
+                title="Table chats — tap a table to open its chat"
+              >
+                <MessageCircle className="h-5 w-5" /> Chats
+                {totalUnread > 0 && (
+                  <span className="absolute -right-1 -top-1 flex h-6 min-w-[24px] items-center justify-center rounded-full bg-red-500 px-1 text-xs font-extrabold text-white ring-2 ring-gray-900">
+                    {totalUnread}
+                  </span>
+                )}
+              </button>
+              {showChatList && (
+                <div className="absolute right-0 z-50 mt-2 w-64 rounded-2xl bg-white p-3 text-gray-900 shadow-xl">
+                  <div className="flex items-center justify-between px-1 pb-2">
+                    <p className="font-extrabold">Table chats</p>
+                    <button
+                      onClick={() => setShowChatList(false)}
+                      className="rounded-full bg-gray-100 px-3 py-1 text-sm font-bold text-gray-600 hover:bg-gray-200"
+                    >
+                      ×
+                    </button>
+                  </div>
+                  <div className="space-y-1.5">
+                    {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                      <button
+                        key={n}
+                        onClick={() => {
+                          setShowChatList(false);
+                          openChat(n);
+                        }}
+                        className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left font-bold ${
+                          (unreadByTable[n] || 0) > 0
+                            ? "bg-red-50 text-red-700 hover:bg-red-100"
+                            : "bg-gray-50 text-gray-700 hover:bg-gray-100"
+                        }`}
+                      >
+                        <span className="flex items-center gap-2">
+                          <MessageCircle className="h-4 w-4" /> Table {n}
+                        </span>
+                        {(unreadByTable[n] || 0) > 0 && (
+                          <span className="flex h-6 min-w-[24px] items-center justify-center rounded-full bg-red-500 px-1 text-xs font-extrabold text-white">
+                            {unreadByTable[n]}
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
             {/* ---- Requests — Pani / Bill / Table saaf, aik button me (number ke sath) ---- */}
             <div className="relative">
               <button
                 onClick={() => setShowRequests((v) => !v)}
                 className="relative flex items-center gap-2 rounded-full bg-emerald-900 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-950"
-                title="Customer requests — Water, Bill, Clean table, Call waiter"
+                title="Customer requests — Water, Bill, Clean table, Call waiter, Low rating"
               >
                 <BellRing className="h-5 w-5" /> Requests
                 {serviceRequests.length > 0 && (
@@ -1476,6 +1645,8 @@ export default function KitchenPage() {
                                 <Receipt className="h-5 w-5" />
                               ) : r.type === "come" ? (
                                 <Bell className="h-5 w-5" />
+                              ) : r.type === "low-rating" ? (
+                                <AlertTriangle className="h-5 w-5 text-red-600" />
                               ) : (
                                 <Sparkles className="h-5 w-5" />
                               )}
@@ -1597,12 +1768,17 @@ export default function KitchenPage() {
                     <p className="mt-3 text-sm font-semibold text-red-700">
                       Cancelled by the customer (double / wrong order) — do NOT make this order.
                     </p>
-                    <button
-                      onClick={() => removeView(view)}
-                      className="mt-4 w-full rounded-full bg-red-600 px-4 py-3 text-base font-bold text-white"
-                    >
-                      Remove
-                    </button>
+                    <div className="mt-4 flex gap-2">
+                      <button
+                        onClick={() => removeView(view)}
+                        className="flex-1 rounded-full bg-red-600 px-4 py-3 text-base font-bold text-white"
+                      >
+                        Remove
+                      </button>
+                      {view.mode === "dine-in" && (
+                        <ChatButton unread={unreadByTable[view.table] || 0} onClick={() => openChat(view.table)} />
+                      )}
+                    </div>
                   </div>
                 ) : (
                   <OrderCard
@@ -1630,6 +1806,8 @@ export default function KitchenPage() {
                     customer={view.customer}
                     countdownMs={view.status === "served" ? null : ORDER_LIMIT_MS - (now - view.createdAt)}
                     instructions={view.instructions}
+                    unreadCount={unreadByTable[view.table] || 0}
+                    onChat={view.mode === "dine-in" ? () => openChat(view.table) : undefined}
                   />
                 )
               )}
@@ -1643,25 +1821,26 @@ export default function KitchenPage() {
           )}
         </div>
 
-        {/* ============ CHAT — table se baat karo (Supabase) ============ */}
-        <div className="mt-6">
-          <p className="mb-4 text-lg font-extrabold">Chat with Table</p>
-          {/* Chat wali table chuno — live order ki table khud lag jati hai */}
-          <div className="mb-3 flex flex-wrap gap-2">
-            {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
-              <button
-                key={n}
-                onClick={() => setChatTable(n)}
-                className={`rounded-full px-4 py-2 font-bold ${
-                  chatTable === n ? "bg-emerald-900 text-white" : "bg-white text-gray-700 shadow-sm hover:bg-[#faf6ef]"
-                }`}
-              >
-                Table {n}
-              </button>
-            ))}
+
+        {/* ============ TABLE CHAT MODAL — card ke Chat button se khulta hai ============ */}
+        {openChatTable !== null && (
+          <div
+            className="fixed inset-0 z-[60] flex items-end justify-center bg-black/50 p-3 sm:items-center sm:p-4"
+            onClick={closeChat}
+          >
+            <div className="max-h-[92vh] w-full max-w-lg overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+              <div className="mb-2 flex justify-end">
+                <button
+                  onClick={closeChat}
+                  className="flex items-center gap-1 rounded-full bg-white px-4 py-2 text-sm font-bold text-gray-700 shadow-md hover:bg-gray-100"
+                >
+                  <X className="h-4 w-4" /> Close chat
+                </button>
+              </div>
+              <ChatBox tableNumber={openChatTable} sender="staff" senderName={staffName} />
+            </div>
           </div>
-          <ChatBox tableNumber={chatTable} sender="staff" senderName={staffName} />
-        </div>
+        )}
 
       </main>
     </div>

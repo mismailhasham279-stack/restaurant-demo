@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   Receipt,
@@ -24,9 +24,11 @@ import {
   Droplets,
   Sparkles,
   Bell,
+  AlertTriangle,
+  X,
 } from "lucide-react";
 import ChatBox from "../../components/ChatBox";
-import { sendChatMessage } from "../../lib/supabase";
+import { sendChatMessage, supabase, type ChatMessage } from "../../lib/supabase";
 import {
   fetchActiveServiceRequests,
   resolveServiceRequest,
@@ -282,7 +284,7 @@ const statusPill = (s: LiveStatus) => {
 // ---- Service requests — customer ki table se Pani / Bill / Table saaf ----
 // localStorage "bistro_service_requests": [{ id, table, type, time }]
 // Track page se aati hain, kitchen/counter "Ho gaya" dabate hi khatam hoti hain.
-type ServiceType = "water" | "bill" | "clean" | "come";
+type ServiceType = "water" | "bill" | "clean" | "come" | "low-rating";
 type ServiceRequest = { id: number | string; table: number; type: ServiceType; time: string };
 const SERVICE_KEY = "bistro_service_requests";
 const SERVICE_LABELS: Record<ServiceType, string> = {
@@ -290,6 +292,7 @@ const SERVICE_LABELS: Record<ServiceType, string> = {
   bill: "Bill please",
   clean: "Clean table",
   come: "Call waiter",
+  "low-rating": "Low rating — check table",
 };
 
 function readServiceRequests(): ServiceRequest[] {
@@ -300,11 +303,118 @@ function readServiceRequests(): ServiceRequest[] {
     return list.filter(
       (r: any) =>
         r && typeof r.id === "number" && Number(r.table) > 0 &&
-        (r.type === "water" || r.type === "bill" || r.type === "clean" || r.type === "come")
+        (r.type === "water" || r.type === "bill" || r.type === "clean" || r.type === "come" || r.type === "low-rating")
     );
   } catch {
     return [];
   }
+}
+
+// ---- Table chat unread — kis table ka naya message aaya hai ----
+// Chat ab page ke neeche nahi hai: har order/table card par apna Chat
+// button hai. Naya customer message aaye to USI table ke card par laal
+// badge aa jata hai. Chat kholte hi badge saaf ho jata hai. Koi
+// auto-switch nahi — screen kahin nahi bhaagti, staff jahan hai wahi rehta hai.
+function useTableChatUnread(channelName: string) {
+  const [openChatTable, setOpenChatTable] = useState<number | null>(null);
+  const [unreadByTable, setUnreadByTable] = useState<Record<number, number>>({});
+  const openChatTableRef = useRef<number | null>(null);
+  // Page khulne se pehle ke messages "dekhe hue" hain — badge sirf naye par
+  const baselineMaxIdRef = useRef<number | null>(null);
+  const processedIdsRef = useRef<Set<number>>(new Set());
+
+  const handleIncoming = (msg: ChatMessage) => {
+    if (msg.sender !== "customer") return;
+    if (baselineMaxIdRef.current === null || msg.id <= baselineMaxIdRef.current) return;
+    if (processedIdsRef.current.has(msg.id)) return;
+    processedIdsRef.current.add(msg.id);
+    // Us table ki chat khuli hai — message wahi dikh raha hai, badge nahi
+    if (openChatTableRef.current === msg.table_number) return;
+    setUnreadByTable((prev) => ({ ...prev, [msg.table_number]: (prev[msg.table_number] || 0) + 1 }));
+  };
+
+  useEffect(() => {
+    if (!supabase) return;
+    const client = supabase;
+    let alive = true;
+    const baseline = async () => {
+      const { data } = await client
+        .from("restaurant_chat_messages")
+        .select("id")
+        .eq("sender", "customer")
+        .order("id", { ascending: false })
+        .limit(1);
+      if (!alive) return;
+      baselineMaxIdRef.current = data && data.length > 0 ? data[0].id : 0;
+    };
+    void baseline();
+    const channel = client
+      .channel(channelName)
+      .on(
+        "postgres_changes",
+        { event: "INSERT", schema: "public", table: "restaurant_chat_messages" },
+        (payload) => {
+          if (alive) handleIncoming(payload.new as ChatMessage);
+        },
+      )
+      .subscribe();
+    // Polling fallback — realtime na chale to har 3 second me naye message dekho
+    const poll = setInterval(async () => {
+      if (baselineMaxIdRef.current === null) return;
+      const { data } = await client
+        .from("restaurant_chat_messages")
+        .select("*")
+        .eq("sender", "customer")
+        .gt("id", baselineMaxIdRef.current)
+        .order("id", { ascending: false })
+        .limit(50);
+      if (!alive || !data) return;
+      for (const row of [...(data as ChatMessage[])].reverse()) handleIncoming(row);
+    }, 3000);
+    return () => {
+      alive = false;
+      client.removeChannel(channel);
+      clearInterval(poll);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [channelName]);
+
+  const openChat = (table: number) => {
+    openChatTableRef.current = table;
+    setOpenChatTable(table);
+    setUnreadByTable((prev) => ({ ...prev, [table]: 0 }));
+  };
+  const closeChat = () => {
+    openChatTableRef.current = null;
+    setOpenChatTable(null);
+  };
+  const totalUnread = Object.values(unreadByTable).reduce((s, n) => s + n, 0);
+  return { openChatTable, unreadByTable, totalUnread, openChat, closeChat };
+}
+
+// ---- Chat button — card par, naya message ho to laal badge ke sath ----
+function ChatButton({ unread, onClick }: { unread: number; onClick: () => void }) {
+  return (
+    <button
+      onClick={(e) => {
+        e.stopPropagation();
+        onClick();
+      }}
+      className={`relative flex shrink-0 items-center gap-1.5 rounded-full px-4 py-2.5 text-sm font-bold ${
+        unread > 0
+          ? "bg-red-500 text-white hover:bg-red-600"
+          : "bg-[#f5efe4] text-emerald-950 hover:bg-[#efe6d4]"
+      }`}
+      title={unread > 0 ? `${unread} new message${unread > 1 ? "s" : ""} — tap to open chat` : "Chat with this table"}
+    >
+      <MessageCircle className="h-5 w-5" /> Chat
+      {unread > 0 && (
+        <span className="absolute -right-1 -top-1 flex h-6 min-w-[24px] items-center justify-center rounded-full bg-white px-1 text-xs font-extrabold text-red-600 ring-2 ring-red-500">
+          {unread}
+        </span>
+      )}
+    </button>
+  );
 }
 
 export default function CounterPage() {
@@ -385,7 +495,7 @@ export default function CounterPage() {
         rows.map((r) => ({
           id: r.id,
           table: r.table_number,
-          type: (r.type === "water" || r.type === "bill" || r.type === "clean" || r.type === "come"
+          type: (r.type === "water" || r.type === "bill" || r.type === "clean" || r.type === "come" || r.type === "low-rating"
             ? r.type
             : "water") as ServiceType,
           time: new Date(r.created_at).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }),
@@ -428,8 +538,11 @@ export default function CounterPage() {
   const [counterQty, setCounterQty] = useState<Record<number, number>>({});
   const [counterMsg, setCounterMsg] = useState("");
 
-  // ---- Chat — table se baat karo (Supabase) + bill chat me bhejo ----
-  const [chatTable, setChatTable] = useState(5);
+  // ---- Chat — har table card par apna Chat button + unread badge ----
+  // Page ke neeche alag chat section NAHI hai. Jis table ka message aaye,
+  // usi ke card par badge aata hai; Chat dabao to usi table ki chat khulti hai.
+  const { openChatTable, unreadByTable, openChat, closeChat } =
+    useTableChatUnread("bistro-counter-chat-unread");
   const [billSentMsg, setBillSentMsg] = useState("");
 
   // Bill chat me bhejo — customer ki chat me bill card aa jayega (Xtrudeo jaisa)
@@ -698,7 +811,7 @@ export default function CounterPage() {
         <div className="mt-10">
           <p className="mb-1 text-xl font-extrabold">Table Requests</p>
           <p className="mb-4 text-sm text-gray-500">
-            The customer asked for water, the bill, cleaning or the waiter — tap &quot;Done&quot; when finished.
+            The customer asked for water, the bill, cleaning, the waiter, or gave a low rating — tap &quot;Done&quot; when finished.
           </p>
           {serviceRequests.length === 0 ? (
             <div className="rounded-2xl border-2 border-dashed border-gray-300 bg-white p-6 text-center shadow-sm">
@@ -716,6 +829,8 @@ export default function CounterPage() {
                         <Receipt className="h-6 w-6" />
                       ) : r.type === "come" ? (
                         <Bell className="h-6 w-6" />
+                      ) : r.type === "low-rating" ? (
+                        <AlertTriangle className="h-6 w-6 text-red-600" />
                       ) : (
                         <Sparkles className="h-6 w-6" />
                       )}
@@ -729,7 +844,7 @@ export default function CounterPage() {
                     onClick={() => doneServiceRequest(r.id)}
                     className="flex shrink-0 items-center gap-1 rounded-full bg-green-600 px-5 py-2.5 font-bold text-white hover:bg-green-700"
                   >
-                    <Check className="h-5 w-5" /> Ho gaya
+                    <Check className="h-5 w-5" /> Done
                   </button>
                 </div>
               ))}
@@ -912,11 +1027,11 @@ export default function CounterPage() {
                     </li>
                   ))}
                 </ul>
-                <div className="mt-4">
+                <div className="mt-4 flex gap-2">
                   {o.status === "Preparing" && (
                     <button
                       onClick={() => advance(o.id)}
-                      className="w-full rounded-full bg-green-600 px-4 py-2 font-bold text-white hover:bg-green-700"
+                      className="flex-1 rounded-full bg-green-600 px-4 py-2 font-bold text-white hover:bg-green-700"
                     >
                       Mark Ready
                     </button>
@@ -924,7 +1039,7 @@ export default function CounterPage() {
                   {o.status === "Ready" && (
                     <button
                       onClick={() => advance(o.id)}
-                      className="w-full rounded-full bg-gray-800 px-4 py-2 font-bold text-white hover:bg-gray-900"
+                      className="flex-1 rounded-full bg-gray-800 px-4 py-2 font-bold text-white hover:bg-gray-900"
                     >
                       Mark Served
                     </button>
@@ -932,11 +1047,13 @@ export default function CounterPage() {
                   {o.status === "Served" && (
                     <button
                       onClick={() => removeServed(o.id)}
-                      className="w-full rounded-full bg-gray-200 px-4 py-2 font-bold text-gray-700 hover:bg-gray-300"
+                      className="flex-1 rounded-full bg-gray-200 px-4 py-2 font-bold text-gray-700 hover:bg-gray-300"
                     >
                       Done — Remove
                     </button>
                   )}
+                  {/* Chat isi order ki table ke sath — naya message aaye to badge yahi */}
+                  <ChatButton unread={unreadByTable[o.table] || 0} onClick={() => openChat(o.table)} />
                 </div>
               </div>
             ))}
@@ -956,12 +1073,12 @@ export default function CounterPage() {
           <p className="mt-1 text-gray-600">Tap an occupied table — its bill shows below.</p>
           <div className="mt-5 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             {TABLES.map((t) => (
-              <button
+              <div
                 key={t.n}
                 onClick={() => t.occupied && setSelectedTable(t)}
                 className={`rounded-2xl border-2 p-5 text-center shadow-sm ${
                   t.occupied
-                    ? "border-emerald-700 bg-[#faf6ef] hover:bg-[#f5efe4]"
+                    ? "cursor-pointer border-emerald-700 bg-[#faf6ef] hover:bg-[#f5efe4]"
                     : "border-gray-200 bg-white"
                 } ${selectedTable?.n === t.n ? "ring-4 ring-emerald-300" : ""}`}
               >
@@ -978,7 +1095,14 @@ export default function CounterPage() {
                     Free
                   </p>
                 )}
-              </button>
+                {/* Chat isi table ke card par — naya message aaye to badge yahi dikhega */}
+                <div className="mt-3 flex justify-center">
+                  <ChatButton
+                    unread={unreadByTable[t.n] || 0}
+                    onClick={() => openChat(t.n)}
+                  />
+                </div>
+              </div>
             ))}
           </div>
 
@@ -1021,6 +1145,17 @@ export default function CounterPage() {
               >
                 <Send className="h-5 w-5" /> Send bill to chat
               </button>
+              <button
+                onClick={() => openChat(selectedTable.n)}
+                className="relative mt-3 flex w-full items-center justify-center gap-2 rounded-full bg-[#f5efe4] px-6 py-3 font-bold text-emerald-950 hover:bg-[#efe6d4]"
+              >
+                <MessageCircle className="h-5 w-5" /> Chat with Table {selectedTable.n}
+                {(unreadByTable[selectedTable.n] || 0) > 0 && (
+                  <span className="absolute -right-1 -top-1 flex h-6 min-w-[24px] items-center justify-center rounded-full bg-red-500 px-1 text-xs font-extrabold text-white ring-2 ring-white">
+                    {unreadByTable[selectedTable.n]}
+                  </span>
+                )}
+              </button>
               {billSentMsg && (
                 <p className="mt-3 rounded-xl bg-green-100 p-3 text-center text-sm font-bold text-green-700">
                   {billSentMsg}
@@ -1030,32 +1165,26 @@ export default function CounterPage() {
           )}
         </section>
 
-        {/* ============ TABLE CHAT — customer se baat karo (Supabase) ============ */}
-        <section className="mt-10">
-          <h2 className="flex items-center gap-2 text-2xl font-bold">
-            <MessageCircle className="h-7 w-7 text-emerald-900" /> Table Chat
-          </h2>
-          <p className="mt-1 text-gray-600">
-            Talk to any table — pick the table and write a message. Send the bill
-            from the bill card above with &quot;Send bill to chat&quot;.
-          </p>
-          <div className="mt-4 flex flex-wrap gap-2">
-            {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
-              <button
-                key={n}
-                onClick={() => setChatTable(n)}
-                className={`rounded-full px-4 py-2 font-bold ${
-                  chatTable === n ? "bg-emerald-900 text-white" : "bg-white text-gray-700 shadow-sm hover:bg-[#faf6ef]"
-                }`}
-              >
-                Table {n}
-              </button>
-            ))}
+
+        {/* ============ TABLE CHAT MODAL — card ke Chat button se khulta hai ============ */}
+        {openChatTable !== null && (
+          <div
+            className="fixed inset-0 z-[60] flex items-end justify-center bg-black/50 p-3 sm:items-center sm:p-4"
+            onClick={closeChat}
+          >
+            <div className="max-h-[92vh] w-full max-w-lg overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+              <div className="mb-2 flex justify-end">
+                <button
+                  onClick={closeChat}
+                  className="flex items-center gap-1 rounded-full bg-white px-4 py-2 text-sm font-bold text-gray-700 shadow-md hover:bg-gray-100"
+                >
+                  <X className="h-4 w-4" /> Close chat
+                </button>
+              </div>
+              <ChatBox tableNumber={openChatTable} sender="staff" senderName={"Counter"} />
+            </div>
           </div>
-          <div className="mt-4">
-            <ChatBox tableNumber={chatTable} sender="staff" senderName="Counter" />
-          </div>
-        </section>
+        )}
 
         {/* ============ DEMO NOTE ============ */}
         <p className="mt-10 rounded-2xl bg-[#faf6ef] p-4 text-center text-sm text-emerald-950">

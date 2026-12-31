@@ -82,7 +82,10 @@ function MenuContent() {
   const table = tableParam || "5";
 
   const [search, setSearch] = useState("");
-  const [category, setCategory] = useState("All");
+  const categoryParam = searchParams.get("category");
+  const [category, setCategory] = useState(
+    categoryParam && CATEGORIES.includes(categoryParam) ? categoryParam : "All"
+  );
   const [cart, setCart] = useState<Record<number, number>>({});
 
   // ---- Order mode ----
@@ -160,7 +163,7 @@ function MenuContent() {
   useEffect(() => {
     const onPop = () => {
       restoreCartFromStorage();
-      setCategory("All");
+      setCategory(categoryParam && CATEGORIES.includes(categoryParam) ? categoryParam : "All");
     };
     const onFocus = () => restoreCartFromStorage();
     const onVis = () => {
